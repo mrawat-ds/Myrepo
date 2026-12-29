@@ -22,6 +22,7 @@ GEMINI_BATCH_SIZE = 30
 GEMINI_MIN_INTERVAL = 4.3  # Stay safely under Gemini Free Tier 15 RPM limit
 _last_gemini_call = 0.0
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+http_session = requests.Session()
 
 class GeneratedDetails(BaseModel):
     sentence: str
@@ -76,11 +77,25 @@ def fetch_merriam_webster(word: str, use_school: bool = False):
 
     base = "https://dictionaryapi.com"
     path = f"/api/v3/references/{ref}/json/{requests.utils.quote(word)}?key={key}"
-    resp = requests.get(base + path, timeout=10)
-    if resp.status_code != 200:
+    resp = None
+    for attempt in range(2):
+        try:
+            resp = http_session.get(base + path, timeout=10)
+            break
+        except requests.RequestException as e:
+            if attempt == 0:
+                time.sleep(1.5)
+            else:
+                print(f"  [M-W warning for '{word}']: {e}", flush=True)
+                return None, True
+
+    if resp is None or resp.status_code != 200:
         return None, True
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError:
+        return None, True
     if not data or not isinstance(data[0], dict):
         return None, True
 
@@ -113,11 +128,28 @@ def fetch_merriam_webster(word: str, use_school: bool = False):
 def fetch_wiktionary(word: str):
     base = "https://dictionaryapi.dev"
     path = f"/api/v2/entries/en/{requests.utils.quote(word)}"
-    resp = requests.get(base + path, timeout=10)
-    if resp.status_code != 200:
+    resp = None
+    for attempt in range(2):
+        try:
+            resp = http_session.get(base + path, timeout=10)
+            if resp.status_code == 429 and attempt == 0:
+                time.sleep(2.0)
+                continue
+            break
+        except requests.RequestException as e:
+            if attempt == 0:
+                time.sleep(1.5)
+            else:
+                print(f"  [Wiktionary warning for '{word}']: {e}", flush=True)
+                return None
+
+    if resp is None or resp.status_code != 200:
         return None
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
     if not data or not isinstance(data, list):
         return None
 
@@ -158,13 +190,13 @@ def _retry_delay_for_error(exc: Exception, attempt: int) -> float:
     msg = str(exc)
     m = re.search(r"retry in (\d+(?:\.\d+)?)s", msg, re.IGNORECASE)
     if m:
-        return float(m.group(1)) + 2.0
+        return min(float(m.group(1)) + 2.0, 65.0)
     m = re.search(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+)s", msg)
     if m:
-        return float(m.group(1)) + 2.0
+        return min(float(m.group(1)) + 2.0, 65.0)
     if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
         return 30.0
-    return float(2 ** (attempt + 1))
+    return min(float(2 ** (attempt + 1)), 60.0)
 
 def generate_with_gemini(word: str, definition: str, pos: str, raw_origin: str, max_retries: int = 6):
     if not gemini_client:
@@ -289,11 +321,17 @@ def save_progress(base_words: list[dict], existing: dict[str, dict]) -> list[dic
 def print_summary(entries: list[dict]) -> None:
     total = len(entries)
     with_def = sum(1 for x in entries if x.get("definition"))
-    with_audio = sum(1 for x in entries if x.get("audioUrl"))
     with_sentence = sum(1 for x in entries if x.get("sentence"))
+    with_origin = sum(1 for x in entries if x.get("origin"))
+    with_audio = sum(1 for x in entries if x.get("audioUrl"))
+    with_mw_audio = sum(
+        1 for x in entries if x.get("audioUrl", "").startswith("https://media.merriam-webster.com/")
+    )
     print(
         f"Summary -> Total: {total} | With definition: {with_def} | "
-        f"With audioUrl: {with_audio} | With sentence: {with_sentence}"
+        f"With sentence: {with_sentence} | With origin: {with_origin} | "
+        f"With audioUrl: {with_audio} (Merriam-Webster: {with_mw_audio})",
+        flush=True,
     )
 
 def apply_gemini_result(base_item: dict, info: dict, generated: dict) -> dict:
@@ -323,6 +361,11 @@ def main():
         "--continue-new",
         action="store_true",
         help="After backfilling existing incomplete entries, continue fetching new words from M-W in the same run.",
+    )
+    parser.add_argument(
+        "--skip-mw",
+        action="store_true",
+        help="Skip Merriam-Webster and use Wiktionary + Gemini directly for remaining words.",
     )
     args = parser.parse_args()
 
@@ -388,73 +431,110 @@ def main():
         print_summary(final_list)
         return
 
-    # Phase 2: Fetch new words (not yet in words.json) from Merriam-Webster / Wiktionary + Gemini.
+    # Phase 2: Fetch new words (not yet in words.json) from Merriam-Webster / Wiktionary,
+    # falling back to Wiktionary + Gemini once both M-W keys reach their daily limit,
+    # and enriching with Gemini in batches of GEMINI_BATCH_SIZE.
+    pending_items = [
+        item
+        for item in base_words
+        if not (
+            item["word"].lower() in existing
+            and existing[item["word"].lower()].get("definition")
+            and existing[item["word"].lower()].get("sentence")
+        )
+    ]
+
+    if pending_items:
+        print(
+            f"Enriching {len(pending_items)} remaining words "
+            f"(already saved: {len(existing)}/{len(base_words)})...",
+            flush=True,
+        )
+
     collegiate_calls = 0
     school_calls = 0
-    processed_new = 0
+    wiktionary_hits = 0
+    gemini_fallback_count = 0
+    mw_limit_logged = False
+    batch_buffer: list[tuple[dict, dict]] = []
 
-    for item in base_words:
+    def flush_batch():
+        if not batch_buffer:
+            return
+        batch_infos = [info for _, info in batch_buffer]
+        generated_map = generate_batch_with_gemini(batch_infos)
+        for base_item, info in batch_buffer:
+            key = base_item["word"].lower()
+            gen = generated_map.get(key, {})
+            existing[key] = apply_gemini_result(base_item, info, gen)
+        batch_buffer.clear()
+        final_list = save_progress(base_words, existing)
+        print(
+            f"Processed {len(final_list)}/{len(base_words)} words "
+            f"(M-W School: {school_calls}, Collegiate: {collegiate_calls}, "
+            f"Wiktionary: {wiktionary_hits}, Gemini-only: {gemini_fallback_count})...",
+            flush=True,
+        )
+
+    for item in pending_items:
         key = item["word"].lower()
-        if key in existing and existing[key].get("definition") and existing[key].get("sentence"):
-            continue
-
         if key in existing:
             info = existing[key]
         else:
-            use_school = bool(MW_SCHOOL_KEY) and school_calls < DAILY_MW_LIMIT_PER_KEY
-            if not use_school and MW_COLLEGIATE_KEY and collegiate_calls >= DAILY_MW_LIMIT_PER_KEY:
-                print(f"\nReached daily Merriam-Webster limit. Progress saved to {OUTPUT_PATH}. Run again tomorrow to continue!")
-                break
+            can_use_school = (not args.skip_mw) and bool(MW_SCHOOL_KEY) and school_calls < DAILY_MW_LIMIT_PER_KEY
+            can_use_collegiate = (not args.skip_mw) and bool(MW_COLLEGIATE_KEY) and collegiate_calls < DAILY_MW_LIMIT_PER_KEY
 
-            info, called_mw = fetch_merriam_webster(item["word"], use_school=use_school)
-            if called_mw:
-                if use_school:
+            info = None
+            if can_use_school:
+                info, called_mw = fetch_merriam_webster(item["word"], use_school=True)
+                if called_mw:
                     school_calls += 1
-                else:
+            elif can_use_collegiate:
+                info, called_mw = fetch_merriam_webster(item["word"], use_school=False)
+                if called_mw:
                     collegiate_calls += 1
+            else:
+                if not mw_limit_logged:
+                    reason = (
+                        "Skipping Merriam-Webster (--skip-mw)."
+                        if args.skip_mw
+                        else f"Reached daily Merriam-Webster limit (School: {school_calls}, Collegiate: {collegiate_calls})."
+                    )
+                    print(
+                        f"{reason} Falling back to Wiktionary + {GEMINI_MODEL} for remaining words...",
+                        flush=True,
+                    )
+                    mw_limit_logged = True
 
             if not info:
-                info = fetch_wiktionary(item["word"]) or {
-                    "partOfSpeech": "",
-                    "syllables": item["word"],
-                    "definition": "",
-                    "origin": "",
-                    "sentence": "",
-                    "audioUrl": "",
-                    "source": "gemini-fallback",
-                }
+                wikt = fetch_wiktionary(item["word"])
+                if wikt and wikt.get("definition"):
+                    info = wikt
+                    wiktionary_hits += 1
+                else:
+                    gemini_fallback_count += 1
+                    info = {
+                        "partOfSpeech": "",
+                        "syllables": item["word"],
+                        "definition": "",
+                        "origin": "",
+                        "sentence": "",
+                        "audioUrl": (wikt.get("audioUrl", "") if wikt else ""),
+                        "source": "gemini-fallback",
+                    }
 
-        sentence = info.get("sentence", "")
-        origin = info.get("origin", "")
-        definition = info.get("definition", "")
-        pos = info.get("partOfSpeech", "")
+            time.sleep(0.08)
 
-        if not sentence or not definition or origin:
-            gen_sent, clean_orig, definition, pos = generate_with_gemini(item["word"], definition, pos, origin)
-            sentence = sentence or gen_sent
-            origin = clean_orig or origin
+        info_with_word = {**info, "word": item["word"]}
+        batch_buffer.append((item, info_with_word))
 
-        enriched = {
-            **item,
-            "partOfSpeech": pos,
-            "syllables": info.get("syllables", item["word"]),
-            "definition": definition,
-            "origin": origin,
-            "sentence": sentence,
-            "audioUrl": fix_mw_audio_url(info.get("audioUrl", "")),
-            "source": info.get("source", ""),
-        }
-        existing[key] = enriched
-        processed_new += 1
+        if len(batch_buffer) >= GEMINI_BATCH_SIZE:
+            flush_batch()
 
-        if processed_new % 10 == 0:
-            final_list = save_progress(base_words, existing)
-            print(f"Processed {len(final_list)}/{len(base_words)} words (M-W Collegiate: {collegiate_calls}, School: {school_calls})...")
-
-        time.sleep(0.15)
+    flush_batch()
 
     final_list = save_progress(base_words, existing)
-    print(f"Saved {len(final_list)} enriched words to {OUTPUT_PATH}.")
+    print(f"Saved {len(final_list)} enriched words to {OUTPUT_PATH}.", flush=True)
     print_summary(final_list)
 
 if __name__ == "__main__":
